@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">TezLoad</string>
+    <string name="app_tagline">Smart Ad-Free Browser &amp; IDM Downloader</string>
+    <string name="notif_channel_downloads">TezLoad Downloads</string>
+    <string name="notif_channel_desc">Active multi-thread downloads ka live status aur speed</string>
+</resources>
