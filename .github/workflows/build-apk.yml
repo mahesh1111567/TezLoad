@@ -38,13 +38,17 @@ jobs:
       - name: Build Debug + Release APK
         run: gradle assembleDebug assembleRelease --no-daemon --stacktrace
 
-      - name: Upload TezLoad APK Artifacts
+      - name: Prepare Release APK Names
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/TezLoad-Lite-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/TezLoad-Lite.apk
+
+      - name: Upload TezLoad Lite APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: TezLoad-apk
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/release/app-release.apk
+          name: TezLoad-Lite-apk
+          path: dist/*.apk
           if-no-files-found: error
 
       - name: Publish APK to GitHub Release
@@ -52,17 +56,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0
-          name: TezLoad v1.0.0
+          name: TezLoad Lite v1.0.0
           body: |
-            TezLoad — Smart Ad-Free Browser & IDM Multi-Thread Download Manager
+            TezLoad Lite — Smart Ad-Free Browser & IDM Multi-Thread Download Manager
 
             - Ad/Popup/Redirect Blocker (Strict/Standard/Off)
+            - Built-in Ad-Free Web Preview + Full WebView Browser
             - Smart Media Link Sniffer (MP4/MKV/ZIP/APK etc.)
             - 1-16x Multi-Thread Fast Downloader with Pause/Resume
             - Auto-categorized downloads in /sdcard/Download/TezLoad
+            - **100% standalone app — kisi local server ki zarurat nahi**
 
-            **APK:** Download `TezLoad.apk` below and install on Android 8.0+.
+            **APK:** `TezLoad-Lite.apk` (release) ya `TezLoad-Lite-debug.apk` download karke Android 8.0+ par install karein.
           files: |
-            app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/release/app-release.apk
+            dist/TezLoad-Lite.apk
+            dist/TezLoad-Lite-debug.apk
           make_latest: true
