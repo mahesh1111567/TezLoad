@@ -55,10 +55,12 @@ jobs:
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: TezLoad Lite v1.0.0
+          tag_name: v1.0.1
+          name: TezLoad Lite v1.0.1
           body: |
             TezLoad Lite — Smart Ad-Free Browser & IDM Multi-Thread Download Manager
+
+            **v1.0.1:** 403 / expired signed-link fix — fresh cookies + auto link refresh + retry with fresh token
 
             - Ad/Popup/Redirect Blocker (Strict/Standard/Off)
             - Built-in Ad-Free Web Preview + Full WebView Browser

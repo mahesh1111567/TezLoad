@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.CookieManager
 import androidx.core.content.FileProvider
 import com.tezload.app.data.AppSettings
 import kotlinx.coroutines.CancellationException
@@ -53,6 +54,7 @@ class MultiThreadDownloadEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateMutex = Mutex()
     private val activeJobs = HashMap<String, Job>()
+    private val autoRefreshed = HashSet<String>()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -60,7 +62,35 @@ class MultiThreadDownloadEngine(
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
+        .addNetworkInterceptor { chain ->
+            // Redirect ke baad bhi WebView ke fresh cookies attach karein (signed/auth CDN links ke liye)
+            val req = chain.request()
+            val liveCookie = runCatching {
+                CookieManager.getInstance().getCookie(req.url.toString())
+            }.getOrNull()
+            val merged = mergeCookies(req.header("Cookie"), liveCookie)
+            if (merged != null) {
+                chain.proceed(req.newBuilder().header("Cookie", merged).build())
+            } else {
+                chain.proceed(req)
+            }
+        }
         .build()
+
+    private class ExpiredLinkException : IOException("Link expire ho gaya (HTTP 403)")
+
+    private fun mergeCookies(vararg sources: String?): String? {
+        val pairs = LinkedHashMap<String, String>()
+        sources.filterNotNull().forEach { raw ->
+            raw.split(';').forEach { part ->
+                val trimmed = part.trim()
+                if (trimmed.isEmpty()) return@forEach
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) pairs[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim()
+            }
+        }
+        return if (pairs.isEmpty()) null else pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -215,12 +245,18 @@ class MultiThreadDownloadEngine(
 
     fun resumeDownload(taskId: String) {
         scope.launch {
-            updateTask(taskId) { current ->
-                if (current.status == DownloadStatus.COMPLETED) current
-                else current.copy(
-                    status = DownloadStatus.QUEUED,
-                    errorMessage = null
-                )
+            autoRefreshed.remove(taskId)
+            val current = _tasks.value.firstOrNull { it.id == taskId }
+            val wasExpired = current?.errorMessage?.contains("403") == true
+            val refreshed = if (wasExpired) refreshExpiredLink(taskId, force = true) else false
+            if (!refreshed) {
+                updateTask(taskId) { task ->
+                    if (task.status == DownloadStatus.COMPLETED) task
+                    else task.copy(
+                        status = DownloadStatus.QUEUED,
+                        errorMessage = null
+                    )
+                }
             }
             DownloadForegroundService.startOrUpdate(context)
             scheduleQueue()
@@ -268,6 +304,45 @@ class MultiThreadDownloadEngine(
         }
     }
 
+    private suspend fun refreshExpiredLink(taskId: String, force: Boolean = false): Boolean {
+        if (!force && !autoRefreshed.add(taskId)) return false
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return false
+
+        // Original (pre-redirect) URL dobara probe karein taaki naya signed/expiring token mile
+        val candidates = listOf(task.url, task.finalUrl).distinct()
+        for (candidate in candidates) {
+            val freshProbe = probeUrl(
+                url = candidate,
+                referer = task.referer,
+                cookie = task.cookie,
+                userAgent = task.userAgent
+            ) ?: continue
+
+            val freshCookie = mergeCookies(
+                task.cookie,
+                runCatching { CookieManager.getInstance().getCookie(freshProbe.finalUrl) }.getOrNull()
+            )
+            val newFinalUrl = freshProbe.finalUrl
+
+            // purane signed token ke parts naye token ke saath match nahi karte, isliye reset
+            stagingDir(taskId).deleteRecursively()
+            updateTask(taskId) {
+                it.copy(
+                    finalUrl = newFinalUrl,
+                    totalBytes = if (freshProbe.totalBytes > 0L) freshProbe.totalBytes else it.totalBytes,
+                    downloadedBytes = 0L,
+                    supportsRange = freshProbe.supportsRange,
+                    cookie = freshCookie ?: it.cookie,
+                    segments = emptyList(),
+                    errorMessage = null,
+                    status = DownloadStatus.QUEUED
+                )
+            }
+            return true
+        }
+        return false
+    }
+
     private suspend fun runDownloadTask(taskId: String) {
         try {
             val initialTask = _tasks.value.firstOrNull { it.id == taskId } ?: return
@@ -287,12 +362,21 @@ class MultiThreadDownloadEngine(
                 it.copy(status = DownloadStatus.CONNECTING, errorMessage = null)
             }
 
-            val probe = probeUrl(
+            var probe = probeUrl(
                 url = initialTask.finalUrl,
                 referer = initialTask.referer,
                 cookie = initialTask.cookie,
                 userAgent = initialTask.userAgent
             )
+            // Purana signed finalUrl expire ho gaya ho to original URL se fresh redirect nikalayein
+            if (probe == null && initialTask.url != initialTask.finalUrl) {
+                probe = probeUrl(
+                    url = initialTask.url,
+                    referer = initialTask.referer,
+                    cookie = initialTask.cookie,
+                    userAgent = initialTask.userAgent
+                )
+            }
 
             val resolvedUrl = probe?.finalUrl ?: initialTask.finalUrl
             val resolvedTotal = if (initialTask.totalBytes > 0L) initialTask.totalBytes else (probe?.totalBytes ?: -1L)
@@ -376,6 +460,18 @@ class MultiThreadDownloadEngine(
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (e: ExpiredLinkException) {
+            val refreshed = refreshExpiredLink(taskId)
+            if (!refreshed) {
+                updateTask(taskId) {
+                    it.copy(
+                        status = DownloadStatus.FAILED,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L,
+                        errorMessage = "Access Denied (403) — Link expire ho gaya. Browser mein page refresh karke fresh link se dobara download karein"
+                    )
+                }
+            }
         } catch (e: Exception) {
             updateTask(taskId) {
                 it.copy(
@@ -418,6 +514,7 @@ class MultiThreadDownloadEngine(
                         .build()
 
                     client.newCall(req).execute().use { resp ->
+                        if (resp.code == 403) throw ExpiredLinkException()
                         if (resp.code != 206 && !(resp.code == 200 && startOffset == 0L)) {
                             throw IOException("Server ne segment range reject kiya (HTTP ${resp.code})")
                         }
@@ -471,6 +568,7 @@ class MultiThreadDownloadEngine(
             }
 
             client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 403) throw ExpiredLinkException()
                 if (!resp.isSuccessful) {
                     throw IOException("HTTP Error ${resp.code}: ${resp.message}")
                 }
@@ -647,16 +745,27 @@ class MultiThreadDownloadEngine(
         referer: String?,
         cookie: String?,
         userAgent: String?
-    ): Request.Builder = Request.Builder()
-        .url(url)
-        .header(
-            "User-Agent",
-            userAgent ?: "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-        )
-        .apply {
-            if (!referer.isNullOrBlank()) header("Referer", referer)
-            if (!cookie.isNullOrBlank()) header("Cookie", cookie)
-        }
+    ): Request.Builder {
+        val liveCookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        val mergedCookie = mergeCookies(cookie, liveCookie)
+        val effectiveReferer = referer?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                val parsed = java.net.URI(url)
+                if (parsed.host != null) "${parsed.scheme}://${parsed.host}/" else null
+            }.getOrNull()
+        return Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                userAgent ?: "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            )
+            .header("Accept", "*/*")
+            .header("Accept-Language", "en-US,en;q=0.9,hi;q=0.8")
+            .apply {
+                if (!effectiveReferer.isNullOrBlank()) header("Referer", effectiveReferer)
+                if (!mergedCookie.isNullOrBlank()) header("Cookie", mergedCookie)
+            }
+    }
 
     private suspend fun updateTask(
         taskId: String,
@@ -709,7 +818,7 @@ class MultiThreadDownloadEngine(
     private fun friendlyError(e: Exception): String {
         val msg = e.message ?: "Network error"
         return when {
-            msg.contains("403") -> "Access Denied (403) — Link expire ho sakta hai, browser se refresh karein"
+            msg.contains("403") -> "Access Denied (403) — Link expire ho gaya. Browser mein page refresh karke fresh link se dobara download karein"
             msg.contains("404") -> "File server par nahi mili (404)"
             msg.contains("timeout", ignoreCase = true) -> "Connection timeout — Dubara try karein"
             msg.contains("Unable to resolve host", ignoreCase = true) -> "Internet connection check karein"
